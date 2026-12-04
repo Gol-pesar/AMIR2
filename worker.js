@@ -1,422 +1,340 @@
 import { connect } from 'cloudflare:sockets';
 
-const DEFAULT_KEY = '1234';
-const PROXY_DIAL_WIDTH = 2;
-const DIRECT_DIAL_WIDTH = 2;
-const DIAL_TIMEOUT_MS = 3500;
-const DNS_CACHE_LIMIT = 256;
-const IDLE_TIMEOUT_MS = 60000;
+const SECRET_DEFAULT = '1234';
+const PROXY_CONCURRENT_DIAL = 2;
+const TCP_CONCURRENT_DIAL = 2;
+const TCP_CONNECT_TIMEOUT_MS = 3000;
+const MAX_DOH_CACHE_ENTRIES = 256;
+const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-const ACK_PLAIN = enc.encode('OK');
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+const okBytes = textEncoder.encode('OK');
 
-const activeSessions = new Map();
-const dnsCache = new Map();
+function xorBuf(buf, key) {
+  const src = toUint8Array(buf);
+  const len = src.length;
+  const out = new Uint8Array(len);
+  if (len === 0) return out;
 
-function applyXor(buf, key) {
-  const src = asBytes(buf);
-  const n = src.length;
-  const out = new Uint8Array(n);
-  if (!n) return out;
-  const m = key.length;
-  for (let i = 0; i < n; i++) {
-    out[i] = src[i] ^ key[i % m];
+  const kLen = key.length;
+  if (kLen === 16 && len >= 32) {
+    const keyCopy = new Uint8Array(16);
+    keyCopy.set(key);
+    const kDv = new DataView(keyCopy.buffer, keyCopy.byteOffset, 16);
+    const kWords = [
+      kDv.getUint32(0, true),
+      kDv.getUint32(4, true),
+      kDv.getUint32(8, true),
+      kDv.getUint32(12, true),
+    ];
+
+    const outDv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    const srcDv = new DataView(src.buffer, src.byteOffset, src.byteLength);
+
+    const alignedWords = len >> 2;
+    for (let w = 0; w < alignedWords; w++) {
+      const off = w * 4;
+      const val = srcDv.getUint32(off, true) ^ kWords[w & 3];
+      outDv.setUint32(off, val, true);
+    }
+
+    const tailStart = alignedWords * 4;
+    for (let i = tailStart; i < len; i++) {
+      out[i] = src[i] ^ keyCopy[i & 15];
+    }
+    return out;
+  }
+
+  for (let i = 0; i < len; i++) {
+    out[i] = src[i] ^ key[i % kLen];
   }
   return out;
 }
 
-async function signHmac(key, msg) {
-  const cryptoKey = await crypto.subtle.importKey(
+async function hmacSha256(key, data) {
+  const k = await crypto.subtle.importKey(
     'raw',
     key,
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
-  return new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, msg));
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, data));
 }
 
-function asBytes(val) {
-  if (val instanceof Uint8Array) return val;
-  if (val instanceof ArrayBuffer) return new Uint8Array(val);
-  if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-  return new Uint8Array(val || 0);
-}
-
-function joinBytes(chunks) {
-  const total = chunks.reduce((acc, c) => acc + c.byteLength, 0);
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.byteLength;
+function createTcpConnector(request) {
+  if (typeof connect === 'function') {
+    return (options, init) => (init === undefined ? connect(options) : connect(options, init));
   }
-  return out;
-}
-
-function sweepSessions() {
-  const now = Date.now();
-  for (const [sid, ctx] of activeSessions.entries()) {
-    if (ctx.closed || now - ctx.touched > IDLE_TIMEOUT_MS) {
-      teardownSession(sid, ctx);
-    }
+  const fetcher = request?.fetcher;
+  if (fetcher && typeof fetcher.connect === 'function') {
+    return (options, init) =>
+      init === undefined ? fetcher.connect(options) : fetcher.connect(options, init);
   }
-}
-
-function teardownSession(sid, ctx) {
-  ctx.closed = true;
-  try { ctx.writer?.releaseLock(); } catch {}
-  try { ctx.reader?.releaseLock(); } catch {}
-  try { ctx.socket?.close(); } catch {}
-  activeSessions.delete(sid);
+  throw new Error('TCP connect unavailable');
 }
 
 export default {
-  async fetch(request, env) {
-    sweepSessions();
-    const parsedUrl = new URL(request.url);
-    const secret =
-      env && env.SECRET !== undefined && env.SECRET !== ''
-        ? String(env.SECRET)
-        : DEFAULT_KEY;
-
-    if (request.method === 'POST' && parsedUrl.pathname === '/tunnel') {
-      return await handleTunnelRequest(request, secret);
+  async fetch(req, env) {
+    try {
+      const up = (req.headers.get('Upgrade') || '').toLowerCase();
+      if (up !== 'websocket') {
+        return new Response(html(), {
+          status: 200,
+          headers: { 'content-type': 'text/html;charset=utf-8' },
+        });
+      }
+      return await wsHandler(req, env);
+    } catch (err) {
+      console.error('fetch error:', err);
+      return new Response('Internal Server Error', { status: 500 });
     }
-
-    return new Response(
-      '<!doctype html><html><head><title>nginx</title></head><body><h1>Welcome to nginx!</h1></body></html>',
-      { status: 200, headers: { 'content-type': 'text/html;charset=utf-8' } }
-    );
   },
 };
 
-async function handleTunnelRequest(request, secret) {
-  try {
-    const sid = request.headers.get('X-Session-ID') || '';
-    const mode = request.headers.get('X-Action') || 'push';
-    if (!sid) return new Response('Missing session id', { status: 400 });
+async function wsHandler(req, env) {
+  const pair = new WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept({ allowHalfOpen: true });
+  server.binaryType = 'arraybuffer';
 
-    const bodyBytes = new Uint8Array(await request.arrayBuffer());
+  const subproto = 'chat.v2';
+  const rawSecret =
+    env && env.SECRET !== undefined && env.SECRET !== ''
+      ? String(env.SECRET)
+      : SECRET_DEFAULT;
 
-    if (mode === 'init') {
-      const hs = decodeInit(bodyBytes, secret);
-      if (!hs.valid) return new Response('Unauthorized', { status: 403 });
+  const st = {
+    ready: false,
+    key: null,
+    sock: null,
+    wr: null,
+    q: [],
+    qHead: 0,
+    qb: 0,
+    dead: false,
+    secret: rawSecret,
+    tcpConnect: null,
+  };
 
-      const socket = await dialDestination(hs, secret);
-      const writer = socket.writable.getWriter();
-      const reader = socket.readable.getReader();
-
-      const ctx = {
-        key: hs.key,
-        socket,
-        writer,
-        reader,
-        incoming: [],
-        closed: false,
-        touched: Date.now(),
-      };
-      activeSessions.set(sid, ctx);
-
-      (async () => {
-        try {
-          while (!ctx.closed) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value?.byteLength) {
-              ctx.incoming.push(value);
-              ctx.touched = Date.now();
-            }
-          }
-        } catch {} finally {
-          ctx.closed = true;
+  server.addEventListener('message', async (ev) => {
+    if (st.dead) return;
+    try {
+      const d = toUint8Array(ev.data);
+      if (!st.ready) {
+        if (!st.secret || st.secret.length < 1) {
+          safeClose(server, 1002, '');
+          st.dead = true;
+          return;
         }
-      })();
-
-      if (hs.initialData && hs.initialData.byteLength > 0) {
-        await writer.write(hs.initialData);
+        const hs = parseInit(d, st.secret);
+        if (!hs.ok) {
+          safeClose(server, 1002, '');
+          st.dead = true;
+          return;
+        }
+        st.ready = true;
+        st.key = hs.key;
+        st.tcpConnect = createTcpConnector(req);
+        await dial(server, st, hs);
+        const ackRaw = await hmacSha256(st.key, okBytes);
+        await safeSend(server, xorBuf(ackRaw.subarray(0, 16), st.key));
+        if (hs.payload && hs.payload.byteLength > 0) {
+          await write(st, hs.payload);
+        }
+        await drain(st);
+      } else if (st.wr) {
+        await write(st, xorBuf(d, st.key));
+      } else {
+        if (st.qb + d.byteLength > MAX_QUEUE_BYTES) {
+          safeClose(server, 1009, '');
+          st.dead = true;
+          destroy(st);
+          return;
+        }
+        const decoded = xorBuf(d, st.key);
+        st.q.push(decoded);
+        st.qb += decoded.byteLength;
       }
-
-      const mac = await signHmac(ctx.key, ACK_PLAIN);
-      const ackBlock = applyXor(mac.subarray(0, 16), ctx.key);
-
-      await sleep(90);
-      const downPayload = drainIncoming(ctx);
-      const responseBody = joinBytes([ackBlock, downPayload]);
-
-      return new Response(responseBody, {
-        status: 200,
-        headers: {
-          'content-type': 'application/octet-stream',
-          'X-Session-Alive': ctx.closed ? '0' : '1',
-        },
-      });
+    } catch (e) {
+      console.error('ws msg:', e);
+      st.dead = true;
+      destroy(st);
+      safeClose(server, 1011, '');
     }
+  });
 
-    const ctx = activeSessions.get(sid);
-    if (!ctx) {
-      return new Response('Unknown session', { status: 410 });
-    }
-    ctx.touched = Date.now();
+  server.addEventListener('close', () => {
+    st.dead = true;
+    destroy(st);
+  });
 
-    if (mode === 'close') {
-      teardownSession(sid, ctx);
-      return new Response('OK', { status: 200 });
-    }
+  server.addEventListener('error', () => {
+    st.dead = true;
+    destroy(st);
+  });
 
-    if (bodyBytes.byteLength > 0 && !ctx.closed) {
-      const plainChunk = applyXor(bodyBytes, ctx.key);
-      await ctx.writer.write(plainChunk);
-    }
-
-    await sleep(45);
-    const downPayload = drainIncoming(ctx);
-    const stillAlive = !ctx.closed || downPayload.byteLength > 0;
-
-    if (ctx.closed && downPayload.byteLength === 0) {
-      teardownSession(sid, ctx);
-    }
-
-    return new Response(downPayload, {
-      status: 200,
-      headers: {
-        'content-type': 'application/octet-stream',
-        'X-Session-Alive': stillAlive ? '1' : '0',
-      },
-    });
-  } catch (err) {
-    return new Response('Error: ' + (err?.message || err), { status: 500 });
-  }
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    headers: { 'sec-websocket-protocol': subproto },
+  });
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function drainIncoming(ctx) {
-  if (ctx.incoming.length === 0) return new Uint8Array(0);
-  const merged = joinBytes(ctx.incoming);
-  ctx.incoming.length = 0;
-  return applyXor(merged, ctx.key);
-}
-
-function decodeInit(raw, secret) {
-  if (!raw || raw.byteLength < 22) return { valid: false };
-  const iv = raw.subarray(0, 16);
-  const secBytes = enc.encode(secret);
-  if (secBytes.length < 1) return { valid: false };
+/**
+ * Encrypted init body format (after 16-byte nonce):
+ * [1B cmd] [2B port] [1B atype] [addr...] [2B proxyipLen] [proxyip utf8 bytes] [payload...]
+ */
+function parseInit(data, secret) {
+  if (!data || data.byteLength < 16 + 1 + 2 + 1 + 2) return { ok: false };
+  const nonce = data.subarray(0, 16);
+  const tb = textEncoder.encode(secret);
+  if (tb.length < 1) return { ok: false };
 
   const key = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) key[i] = secBytes[i % secBytes.length] ^ iv[i];
+  for (let i = 0; i < 16; i++) key[i] = tb[i % tb.length] ^ nonce[i];
 
-  const clear = applyXor(raw.subarray(16), key);
-  if (clear.byteLength < 6) return { valid: false };
+  const body = xorBuf(data.subarray(16), key);
+  if (body.byteLength < 1 + 2 + 1 + 2) return { ok: false };
 
-  let idx = 0;
-  const op = clear[idx++];
-  if (op !== 1 && op !== 2) return { valid: false };
+  let p = 0;
+  const cmd = body[p++];
+  if (cmd !== 1 && cmd !== 2) return { ok: false };
 
-  const port = (clear[idx] << 8) | clear[idx + 1];
-  idx += 2;
-  if (port <= 0 || port > 65535) return { valid: false };
+  const port = (body[p] << 8) | body[p + 1];
+  p += 2;
+  if (port <= 0 || port > 65535) return { ok: false };
 
-  const addrType = clear[idx++];
+  const at = body[p++];
   let host = '';
-  if (addrType === 1) {
-    if (idx + 4 > clear.byteLength) return { valid: false };
-    host = `${clear[idx]}.${clear[idx + 1]}.${clear[idx + 2]}.${clear[idx + 3]}`;
-    idx += 4;
-  } else if (addrType === 2) {
-    if (idx + 1 > clear.byteLength) return { valid: false };
-    const hLen = clear[idx++];
-    if (hLen === 0 || idx + hLen > clear.byteLength) return { valid: false };
-    host = dec.decode(clear.subarray(idx, idx + hLen));
-    idx += hLen;
-  } else if (addrType === 3) {
-    if (idx + 16 > clear.byteLength) return { valid: false };
-    const groups = [];
+  if (at === 1) {
+    if (p + 4 > body.byteLength) return { ok: false };
+    host = `${body[p]}.${body[p + 1]}.${body[p + 2]}.${body[p + 3]}`;
+    p += 4;
+  } else if (at === 2) {
+    if (p + 1 > body.byteLength) return { ok: false };
+    const l = body[p++];
+    if (l === 0 || p + l > body.byteLength) return { ok: false };
+    host = textDecoder.decode(body.subarray(p, p + l));
+    p += l;
+  } else if (at === 3) {
+    if (p + 16 > body.byteLength) return { ok: false };
+    const a = [];
     for (let i = 0; i < 8; i++) {
-      groups.push(((clear[idx + i * 2] << 8) | clear[idx + i * 2 + 1]).toString(16));
+      a.push(((body[p + i * 2] << 8) | body[p + i * 2 + 1]).toString(16));
     }
-    host = groups.join(':');
-    idx += 16;
+    host = a.join(':');
+    p += 16;
   } else {
-    return { valid: false };
+    return { ok: false };
   }
-  if (!host) return { valid: false };
+  if (!host) return { ok: false };
 
-  if (idx + 2 > clear.byteLength) return { valid: false };
-  const proxyLen = (clear[idx] << 8) | clear[idx + 1];
-  idx += 2;
-  if (idx + proxyLen > clear.byteLength) return { valid: false };
+  if (p + 2 > body.byteLength) return { ok: false };
+  const proxyLen = (body[p] << 8) | body[p + 1];
+  p += 2;
+  if (p + proxyLen > body.byteLength) return { ok: false };
 
-  const proxyTarget =
-    proxyLen > 0 ? dec.decode(clear.subarray(idx, idx + proxyLen)).trim() : '';
-  idx += proxyLen;
+  const proxyip =
+    proxyLen > 0 ? textDecoder.decode(body.subarray(p, p + proxyLen)).trim() : '';
+  p += proxyLen;
 
   return {
-    valid: true,
-    host,
+    ok: true,
+    hostname: host,
     port,
-    proxyTarget,
+    proxyip,
     key,
-    initialData: clear.subarray(idx),
+    payload: body.subarray(p),
   };
 }
 
-async function dialDestination(hs, secret) {
-  const { host, port, proxyTarget } = hs;
-  const reasons = [];
+// DoH cache
+const dohCache = new Map();
 
-  try {
-    const winner = await raceTcp(
-      Array.from({ length: DIRECT_DIAL_WIDTH }, () => ({ hostname: host, port }))
-    );
-    return winner.socket;
-  } catch (err) {
-    reasons.push('direct: ' + (err?.message || err));
+function putDohCache(key, entry) {
+  if (dohCache.size >= MAX_DOH_CACHE_ENTRIES) {
+    const oldestKey = dohCache.keys().next().value;
+    if (oldestKey !== undefined) dohCache.delete(oldestKey);
   }
-
-  if (proxyTarget) {
-    try {
-      const pool = await resolveProxyPool(proxyTarget, host, secret);
-      return await connectProxyPool(pool, host, port, true);
-    } catch (err) {
-      reasons.push('proxy: ' + (err?.message || err));
-    }
-  }
-
-  throw new Error('dial failed: ' + reasons.join(' | '));
+  dohCache.set(key, entry);
 }
 
-async function openTcp(hostname, port) {
-  const sock = connect({ hostname, port });
-  await Promise.race([
-    sock.opened,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`timeout ${hostname}:${port}`)), DIAL_TIMEOUT_MS)
-    ),
-  ]);
-  return sock;
-}
-
-async function raceTcp(targets) {
-  if (targets.length === 1) {
-    return {
-      socket: await openTcp(targets[0].hostname, targets[0].port),
-      target: targets[0],
-    };
-  }
-  const pending = targets.map((t) =>
-    openTcp(t.hostname, t.port).then((socket) => ({ socket, target: t }))
-  );
-  const first = await Promise.any(pending);
-  for (const item of pending) {
-    item.then((entry) => {
-      if (entry.socket !== first.socket) {
-        try { entry.socket.close(); } catch {}
-      }
-    }).catch(() => {});
-  }
-  return first;
-}
-
-async function connectProxyPool(pool, fallbackHost, fallbackPort, allowFallback = true) {
-  if (pool && pool.length > 0) {
-    const step = Math.max(1, PROXY_DIAL_WIDTH);
-    for (let i = 0; i < pool.length; i += step) {
-      const batch = [];
-      for (let j = 0; j < step && i + j < pool.length; j++) {
-        const [hostname, port] = pool[i + j];
-        batch.push({ hostname, port });
-      }
-      try {
-        const win = await raceTcp(batch);
-        return win.socket;
-      } catch {}
-    }
-  }
-  if (allowFallback) {
-    return await openTcp(fallbackHost, fallbackPort);
-  }
-  throw new Error('proxy pool exhausted');
-}
-
-function cacheDns(k, entry) {
-  if (dnsCache.size >= DNS_CACHE_LIMIT) {
-    const oldest = dnsCache.keys().next().value;
-    if (oldest !== undefined) dnsCache.delete(oldest);
-  }
-  dnsCache.set(k, entry);
-}
-
-async function queryDoh(name, rrtype, endpoint = 'https://cloudflare-dns.com/dns-query') {
-  const cacheKey = `${name}:${rrtype}`;
+async function dohQuery(domain, rtype, doh = 'https://cloudflare-dns.com/dns-query') {
+  const key = `${domain}:${rtype}`;
   const now = Date.now();
-  const hit = dnsCache.get(cacheKey);
-  if (hit && now < hit.expires) return hit.records;
+  const cached = dohCache.get(key);
+  if (cached && now < cached.exp) return cached.data;
 
-  const qtype = { A: 1, TXT: 16, AAAA: 28 }[rrtype] || 1;
-  const labels = name.replace(/\.$/, '').split('.').filter(Boolean);
-  if (!labels.length) return [];
+  const qtype = { A: 1, TXT: 16, AAAA: 28 }[rtype] || 1;
+  const parts = domain.replace(/\.$/, '').split('.').filter(Boolean);
+  if (!parts.length) return [];
 
-  const wireParts = [];
-  for (const lbl of labels) {
-    const b = enc.encode(lbl);
+  const qnameParts = [];
+  for (const label of parts) {
+    const b = textEncoder.encode(label);
     if (b.length === 0 || b.length > 63) return [];
-    wireParts.push(new Uint8Array([b.length]), b);
+    qnameParts.push(new Uint8Array([b.length]), b);
   }
-  wireParts.push(new Uint8Array([0]));
-  const qname = joinBytes(wireParts);
+  qnameParts.push(new Uint8Array([0]));
+  const qname = concat(qnameParts);
 
-  const pkt = new Uint8Array(12 + qname.length + 4);
-  const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+  const q = new Uint8Array(12 + qname.length + 4);
+  const dv = new DataView(q.buffer, q.byteOffset, q.byteLength);
   dv.setUint16(0, Math.floor(Math.random() * 65535), false);
   dv.setUint16(2, 0x0100, false);
   dv.setUint16(4, 1, false);
-  pkt.set(qname, 12);
+  q.set(qname, 12);
   dv.setUint16(12 + qname.length, qtype, false);
   dv.setUint16(12 + qname.length + 2, 1, false);
 
   try {
-    const res = await fetch(endpoint, {
+    const resp = await fetch(doh, {
       method: 'POST',
       headers: {
         'content-type': 'application/dns-message',
         accept: 'application/dns-message',
       },
-      body: pkt,
+      body: q,
     });
-    if (!res.ok) return [];
-    const buf = new Uint8Array(await res.arrayBuffer());
+    if (!resp.ok) return [];
+    const buf = new Uint8Array(await resp.arrayBuffer());
     if (buf.byteLength < 12) return [];
 
     const rdv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    const qcount = rdv.getUint16(4, false);
-    const acount = rdv.getUint16(6, false);
+    const qd = rdv.getUint16(4, false);
+    const an = rdv.getUint16(6, false);
     let off = 12;
 
-    for (let i = 0; i < qcount; i++) {
+    for (let i = 0; i < qd; i++) {
       while (off < buf.length && buf[off] !== 0) {
-        if ((buf[off] & 0xc0) === 0xc0) { off += 2; break; }
+        if ((buf[off] & 0xc0) === 0xc0) {
+          off += 2;
+          break;
+        }
         off += buf[off] + 1;
       }
       if (off < buf.length && buf[off] === 0) off += 1;
       off += 4;
     }
 
-    const records = [];
-    for (let i = 0; i < acount && off + 10 <= buf.length; i++) {
+    const ans = [];
+    for (let i = 0; i < an && off + 10 <= buf.length; i++) {
       while (off < buf.length && buf[off] !== 0) {
-        if ((buf[off] & 0xc0) === 0xc0) { off += 2; break; }
+        if ((buf[off] & 0xc0) === 0xc0) {
+          off += 2;
+          break;
+        }
         off += buf[off] + 1;
       }
       if (off < buf.length && buf[off] === 0) off += 1;
       if (off + 10 > buf.length) break;
 
-      const rtype = rdv.getUint16(off, false);
-      off += 4;
+      const type = rdv.getUint16(off, false);
+      off += 2;
+      off += 2; // class
       const ttl = rdv.getUint32(off, false);
       off += 4;
       const rdlen = rdv.getUint16(off, false);
@@ -426,106 +344,324 @@ async function queryDoh(name, rrtype, endpoint = 'https://cloudflare-dns.com/dns
       const rdata = buf.subarray(off, off + rdlen);
       off += rdlen;
 
-      let value = '';
-      if (rtype === 1 && rdlen === 4) {
-        value = `${rdata[0]}.${rdata[1]}.${rdata[2]}.${rdata[3]}`;
-      } else if (rtype === 28 && rdlen === 16) {
-        const segs = [];
+      let data = '';
+      if (type === 1 && rdlen === 4) {
+        data = `${rdata[0]}.${rdata[1]}.${rdata[2]}.${rdata[3]}`;
+      } else if (type === 28 && rdlen === 16) {
+        const s = [];
         for (let j = 0; j < 16; j += 2) {
-          segs.push(((rdata[j] << 8) | rdata[j + 1]).toString(16));
+          s.push(((rdata[j] << 8) | rdata[j + 1]).toString(16));
         }
-        value = segs.join(':');
-      } else if (rtype === 16) {
-        let p = 0;
-        const pieces = [];
-        while (p < rdlen) {
-          const slen = rdata[p++];
-          if (p + slen > rdlen) break;
-          pieces.push(dec.decode(rdata.subarray(p, p + slen)));
-          p += slen;
+        data = s.join(':');
+      } else if (type === 16) {
+        let o = 0;
+        const ps = [];
+        while (o < rdlen) {
+          const l = rdata[o++];
+          if (o + l > rdlen) break;
+          ps.push(textDecoder.decode(rdata.subarray(o, o + l)));
+          o += l;
         }
-        value = pieces.join('');
+        data = ps.join('');
       }
-      records.push({ type: rtype, data: value, ttl });
+      ans.push({ type, data, ttl });
     }
 
-    const matching = records.filter((r) => r.type === qtype);
-    const minTtl = matching.length ? Math.min(...matching.map((r) => r.ttl)) : 300;
-    cacheDns(cacheKey, { records, expires: now + Math.max(minTtl || 300, 300) * 1000 });
-    return records;
-  } catch {
+    const related = ans.filter((a) => a.type === qtype);
+    const minTTL = related.length ? Math.min(...related.map((a) => a.ttl)) : 300;
+    putDohCache(key, { data: ans, exp: now + Math.max(minTTL || 300, 300) * 1000 });
+    return ans;
+  } catch (e) {
     return [];
   }
 }
 
-function isLiteralIp(str) {
+function concat(arrays) {
+  const total = arrays.reduce((s, a) => s + a.byteLength, 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const a of arrays) {
+    out.set(a, o);
+    o += a.byteLength;
+  }
+  return out;
+}
+
+function isIP(s) {
   return (
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(str) ||
-    (str.includes(':') && /^[0-9a-fA-F:]+$/.test(str))
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(s) ||
+    (s.includes(':') && /^[0-9a-fA-F:]+$/.test(s))
   );
 }
 
-async function resolveProxyPool(proxySpec, destDomain, seedSalt) {
-  const entries = proxySpec.split(',').map((s) => s.trim()).filter(Boolean);
-  const candidates = [];
+async function resolveAddressPort(proxyIP, targetDomain, seedSource) {
+  const proxyList = proxyIP
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allAddrs = [];
 
-  function splitHostPort(item) {
-    if (item.startsWith('[')) {
-      const match = item.match(/^\[([^\]]+)\]:(\d+)$/);
-      if (match) return [match[1], parseInt(match[2], 10)];
+  function parseHostPort(s) {
+    if (s.startsWith('[')) {
+      const m = s.match(/^\[([^\]]+)\]:(\d+)$/);
+      if (m) return [m[1], parseInt(m[2], 10)];
     }
-    const colon = item.lastIndexOf(':');
-    if (colon > 0 && /^\d+$/.test(item.slice(colon + 1))) {
-      return [item.slice(0, colon), parseInt(item.slice(colon + 1), 10)];
+    const idx = s.lastIndexOf(':');
+    if (idx > 0 && /^\d+$/.test(s.slice(idx + 1))) {
+      return [s.slice(0, idx), parseInt(s.slice(idx + 1), 10)];
     }
-    return [item, 443];
+    return [s, 443];
   }
 
-  function extractTxtTargets(txtList) {
-    return txtList
-      .flatMap((line) => {
-        if (line.startsWith('"') && line.endsWith('"')) line = line.slice(1, -1);
-        return line.replace(/\\010/g, ',').replace(/\n/g, ',').split(',').map((s) => s.trim()).filter(Boolean);
+  function parseTXT(txtData) {
+    return txtData
+      .flatMap((d) => {
+        if (d.startsWith('"') && d.endsWith('"')) d = d.slice(1, -1);
+        return d
+          .replace(/\\010/g, ',')
+          .replace(/\n/g, ',')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
       })
-      .map((entry) => splitHostPort(entry));
+      .map((p) => parseHostPort(p));
   }
 
-  for (const rawEntry of entries) {
-    let [h, p] = splitHostPort(rawEntry);
-    const tpMatch = rawEntry.match(/\.tp(\d+)/);
-    if (tpMatch) p = parseInt(tpMatch[1], 10);
-    if (isLiteralIp(h)) {
-      candidates.push([h, p]);
+  for (const raw of proxyList) {
+    let [host, port] = parseHostPort(raw);
+    const tp = raw.match(/\.tp(\d+)/);
+    if (tp) port = parseInt(tp[1], 10);
+    if (isIP(host)) {
+      allAddrs.push([host, port]);
       continue;
     }
-    const [txtRes, aRes] = await Promise.all([queryDoh(h, 'TXT'), queryDoh(h, 'A')]);
-    const txtVals = txtRes.filter((r) => r.type === 16).map((r) => r.data);
-    const txtParsed = extractTxtTargets(txtVals);
-    if (txtParsed.length) {
-      candidates.push(...txtParsed);
+    const [txt, a] = await Promise.all([dohQuery(host, 'TXT'), dohQuery(host, 'A')]);
+    const txtData = txt.filter((r) => r.type === 16).map((r) => r.data);
+    const txtAddrs = parseTXT(txtData);
+    if (txtAddrs.length) {
+      allAddrs.push(...txtAddrs);
       continue;
     }
-    const aVals = aRes.filter((r) => r.type === 1).map((r) => r.data);
-    if (aVals.length) {
-      candidates.push(...aVals.map((ip) => [ip, p]));
+    const aData = a.filter((r) => r.type === 1).map((r) => r.data);
+    if (aData.length) {
+      allAddrs.push(...aData.map((ip) => [ip, port]));
       continue;
     }
-    const aaaaRes = await queryDoh(h, 'AAAA');
-    const aaaaVals = aaaaRes.filter((r) => r.type === 28).map((r) => `[${r.data}]`);
-    if (aaaaVals.length) {
-      candidates.push(...aaaaVals.map((ip) => [ip, p]));
+    const aaaa = await dohQuery(host, 'AAAA');
+    const aaaaData = aaaa.filter((r) => r.type === 28).map((r) => `[${r.data}]`);
+    if (aaaaData.length) {
+      allAddrs.push(...aaaaData.map((ip) => [ip, port]));
     } else {
-      candidates.push([h, p]);
+      allAddrs.push([host, port]);
     }
   }
 
-  const rootDomain = destDomain.includes('.')
-    ? destDomain.split('.').slice(-2).join('.')
-    : destDomain;
-  let state = [...(rootDomain + seedSalt)].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  candidates.sort((a, b) => a[0].localeCompare(b[0]));
-  const ordered = [...candidates].sort(
-    () => ((state = (state * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) - 0.5
+  const targetRoot = targetDomain.includes('.')
+    ? targetDomain.split('.').slice(-2).join('.')
+    : targetDomain;
+  let seed = [...(targetRoot + seedSource)].reduce((a, c) => a + c.charCodeAt(0), 0);
+  allAddrs.sort((a, b) => a[0].localeCompare(b[0]));
+  const shuffled = [...allAddrs].sort(
+    () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) - 0.5
   );
-  return ordered.slice(0, 8);
+  return shuffled.slice(0, 8);
+}
+
+async function connectProxyIP(
+  tcpConnect,
+  allAddrs,
+  initialData,
+  fallbackHost,
+  fallbackPort,
+  fallback = true
+) {
+  if (allAddrs && allAddrs.length > 0) {
+    const concurrency = Math.max(1, PROXY_CONCURRENT_DIAL);
+    for (let i = 0; i < allAddrs.length; i += concurrency) {
+      const candidates = [];
+      for (let j = 0; j < concurrency && i + j < allAddrs.length; j++) {
+        const [h, p] = allAddrs[i + j];
+        candidates.push({ hostname: h, port: p });
+      }
+      try {
+        const winner = await openConcurrentCandidates(tcpConnect, candidates);
+        if (dataLength(initialData) > 0) await writeInitial(winner.socket, initialData);
+        return winner.socket;
+      } catch (e) {
+        console.error(`[proxyip] batch ${i} fail:`, e?.message || e);
+      }
+    }
+  }
+  if (fallback) {
+    const sock = await openTcpSocket(tcpConnect, fallbackHost, fallbackPort);
+    if (dataLength(initialData) > 0) await writeInitial(sock, initialData);
+    return sock;
+  }
+  throw new Error('[proxyip] all failed');
+}
+
+async function openConcurrentCandidates(tcpConnect, candidates) {
+  if (candidates.length === 1) {
+    return {
+      socket: await openTcpSocket(tcpConnect, candidates[0].hostname, candidates[0].port),
+      candidate: candidates[0],
+    };
+  }
+  const attempts = candidates.map((c) =>
+    openTcpSocket(tcpConnect, c.hostname, c.port).then((s) => ({ socket: s, candidate: c }))
+  );
+  const winner = await Promise.any(attempts);
+  for (const a of attempts) {
+    a.then((w) => {
+      if (w.socket !== winner.socket) {
+        try {
+          w.socket.close();
+        } catch {}
+      }
+    }).catch(() => {});
+  }
+  return winner;
+}
+
+async function openTcpSocket(tcpConnect, host, port) {
+  const sock = tcpConnect({ hostname: host, port });
+  await withTimeout(sock.opened, TCP_CONNECT_TIMEOUT_MS, `connect ${host}:${port}`);
+  return sock;
+}
+
+async function writeInitial(sock, data) {
+  if (dataLength(data) <= 0) return;
+  const w = sock.writable.getWriter();
+  try {
+    await w.write(toUint8Array(data));
+  } finally {
+    try {
+      w.releaseLock();
+    } catch {}
+  }
+}
+
+function toUint8Array(d) {
+  if (d instanceof Uint8Array) return d;
+  if (d instanceof ArrayBuffer) return new Uint8Array(d);
+  if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+  return new Uint8Array(d || 0);
+}
+
+function dataLength(d) {
+  return d ? d.byteLength ?? d.length ?? 0 : 0;
+}
+
+async function dial(server, st, hs) {
+  const { hostname, port, proxyip, payload } = hs;
+  let sock = null;
+  const errs = [];
+
+  try {
+    sock = await openConcurrentCandidates(
+      st.tcpConnect,
+      Array.from({ length: TCP_CONCURRENT_DIAL }, () => ({ hostname, port }))
+    ).then((r) => r.socket);
+    if (dataLength(payload) > 0) await writeInitial(sock, payload);
+  } catch (e) {
+    errs.push('direct: ' + (e?.message || e));
+    sock = null;
+  }
+
+  if (!sock && proxyip) {
+    try {
+      const allAddrs = await resolveAddressPort(proxyip, hostname, st.secret);
+      sock = await connectProxyIP(st.tcpConnect, allAddrs, payload, hostname, port, true);
+    } catch (e) {
+      errs.push('proxyip: ' + (e?.message || e));
+      sock = null;
+    }
+  }
+
+  if (!sock) throw new Error('dial all failed: ' + errs.join(' | '));
+
+  st.sock = sock;
+  st.wr = sock.writable.getWriter();
+
+  (async () => {
+    const rd = sock.readable.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        if (!value?.byteLength) continue;
+        if (st.dead) break;
+        await safeSend(server, xorBuf(value, st.key));
+      }
+    } catch (e) {
+      console.error('remote read:', e);
+    } finally {
+      try {
+        rd.releaseLock();
+      } catch {}
+      st.dead = true;
+      destroy(st);
+      safeClose(server, 1000, '');
+    }
+  })();
+}
+
+async function safeSend(ws, data) {
+  try {
+    await ws.send(data);
+  } catch {}
+}
+
+function safeClose(ws, code = 1000, reason = '') {
+  try {
+    ws.close(code, reason);
+  } catch {}
+}
+
+async function withTimeout(p, ms, label) {
+  let t;
+  try {
+    return await Promise.race([
+      p,
+      new Promise((_, rej) => {
+        t = setTimeout(() => rej(new Error(label + ' timeout')), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function write(st, b) {
+  if (!st.wr) throw new Error('no writer');
+  await st.wr.write(b);
+}
+
+async function drain(st) {
+  while (st.qHead < st.q.length && st.wr) {
+    const c = st.q[st.qHead++];
+    st.qb -= c.byteLength;
+    await write(st, c);
+  }
+  st.q.length = 0;
+  st.qHead = 0;
+  st.qb = 0;
+}
+
+function destroy(st) {
+  try {
+    st.wr?.releaseLock();
+  } catch {}
+  try {
+    st.sock?.close();
+  } catch {}
+  st.wr = null;
+  st.sock = null;
+  st.q.length = 0;
+  st.qHead = 0;
+  st.qb = 0;
+}
+
+function html() {
+  return '<!doctype html><html><head><title>nginx</title></head><body><h1>Welcome to nginx!</h1></body></html>';
 }
